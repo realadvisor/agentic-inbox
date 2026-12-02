@@ -19,7 +19,7 @@ async function mailboxSuggestions(
 			SELECT ${mailbox}::text AS mailbox_id, true AS local
 			UNION ALL
 			SELECT id, false FROM mailboxes
-			WHERE id='all@ingest.realadvisor.com' AND email=id AND id<>${mailbox}
+			WHERE id='all@ingest.realadvisor.com' AND email=id AND id<>${mailbox} AND NOT admin_only
 		), candidates AS (
 			SELECT contact.*, sources.local FROM sources
 			CROSS JOIN LATERAL (

@@ -46,6 +46,36 @@ import { SenderStore } from "./senders";
 import { scopeSenders } from "../shared/senders";
 import { sendReal, type MailSender } from "./outbound";
 import { liveSender, mailboxConfig } from "./mailboxes";
+import { encryptSecret, validateUrl } from "./webhooks/security";
+
+const domainName = z
+	.string()
+	.trim()
+	.toLowerCase()
+	.max(253)
+	.regex(
+		/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/,
+		"Use a valid domain name",
+	);
+const mailboxControlsSchema = z.object({
+	collector_only: z.boolean().optional(),
+	admin_only: z.boolean().optional(),
+	skip_classifiers: z.boolean().optional(),
+	outbound_sender_domains: z
+		.array(domainName)
+		.max(50)
+		.transform((v) => [...new Set(v)])
+		.optional(),
+	drop_automated_and_calendar: z.boolean().optional(),
+	pre_ingest_gate_url: z.string().trim().max(2000).nullable().optional(),
+	pre_ingest_gate_secret: z
+		.string()
+		.trim()
+		.min(16)
+		.max(256)
+		.nullable()
+		.optional(),
+});
 
 const id = z.string().uuid();
 const tagSchema = z
@@ -256,6 +286,7 @@ export function createApi(db: Database, options: ApiOptions) {
 			admin: isAdmin,
 			actor: options.actor ?? "local-preview",
 			objects: options.recoveryObjects,
+			webhookSecretKey: options.webhookSecretKey,
 		}),
 	);
 	app.get("/api/health", async (c) => {
@@ -301,7 +332,7 @@ export function createApi(db: Database, options: ApiOptions) {
 		),
 	);
 	app.get("/api/v1/sender-identities", async (c) => {
-		const config = await senders.configuration();
+		const config = await senders.configuration(isAdmin || !!c.get("apiKey"));
 		if (isLive)
 			config.senders = config.senders.map((s) => ({
 				...s,
@@ -417,11 +448,83 @@ export function createApi(db: Database, options: ApiOptions) {
 		if (!rows.length) throw new HTTPException(404);
 		return c.body(null, 204);
 	});
+	async function prepareGateConfig(
+		urlInput: string | null | undefined,
+		secretInput: string | null | undefined,
+		existingUrl: string | null,
+		existingSecretEncrypted: string | null,
+	) {
+		const nextUrl = urlInput === undefined ? existingUrl : urlInput;
+		if (nextUrl) {
+			try {
+				validateUrl(nextUrl);
+			} catch {
+				throw new HTTPException(400, {
+					message:
+						"Use a public HTTPS hostname without credentials or a custom port",
+				});
+			}
+		}
+		if (!nextUrl) {
+			if (typeof secretInput === "string")
+				throw new HTTPException(400, {
+					message:
+						"Set pre_ingest_gate_url before configuring a signing secret",
+				});
+			return {
+				url: null as string | null,
+				secretEncrypted: null as string | null,
+				generatedSecret: undefined as string | undefined,
+			};
+		}
+		if (secretInput === null)
+			throw new HTTPException(400, {
+				message: "Clear pre_ingest_gate_url before removing its signing secret",
+			});
+		if (typeof secretInput === "string") {
+			if (!/^[a-f0-9]{64}$/i.test(options.webhookSecretKey ?? ""))
+				throw new HTTPException(503, {
+					message:
+						"Configure WEBHOOK_SECRET_KEY before setting a pre-ingest gate",
+				});
+			return {
+				url: nextUrl,
+				secretEncrypted: await encryptSecret(
+					secretInput,
+					options.webhookSecretKey!,
+				),
+				generatedSecret: undefined as string | undefined,
+			};
+		}
+		if (existingSecretEncrypted)
+			return {
+				url: nextUrl,
+				secretEncrypted: existingSecretEncrypted,
+				generatedSecret: undefined as string | undefined,
+			};
+		if (!/^[a-f0-9]{64}$/i.test(options.webhookSecretKey ?? ""))
+			throw new HTTPException(503, {
+				message:
+					"Configure WEBHOOK_SECRET_KEY before setting a pre-ingest gate",
+			});
+		const generatedSecret =
+			"whsec_" +
+			Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("hex");
+		return {
+			url: nextUrl,
+			secretEncrypted: await encryptSecret(
+				generatedSecret,
+				options.webhookSecretKey!,
+			),
+			generatedSecret,
+		};
+	}
 	app.get("/api/v1/mailboxes", async (c) =>
 		c.json(
 			(await store.listMailboxes()).filter(
 				(m) =>
 					(!c.get("apiKey") || c.get("apiKey")!.mailbox_ids.includes(m.id)) &&
+					(isAdmin || !!c.get("apiKey") || !m.admin_only) &&
 					(options.mode !== "live" || liveSender(m.id)),
 			),
 		),
@@ -431,8 +534,8 @@ export function createApi(db: Database, options: ApiOptions) {
 			throw new HTTPException(403, {
 				message: "Mailbox creation requires an enabled mailbox administrator",
 			});
-		const input = z
-			.object({
+		const input = mailboxControlsSchema
+			.extend({
 				email: z.string().email().max(254),
 				name: z.string().trim().min(1).max(120),
 			})
@@ -443,26 +546,48 @@ export function createApi(db: Database, options: ApiOptions) {
 				message:
 					"Use a valid address on ingest.realadvisor.com (letters, numbers, dots, hyphens or underscores; maximum 64 characters before @)",
 			});
+		const gate = await prepareGateConfig(
+			input.pre_ingest_gate_url,
+			input.pre_ingest_gate_secret,
+			null,
+			null,
+		);
+		const created = await store.createMailbox(address, input.name, options.actor, {
+			collector_only: input.collector_only,
+			admin_only: input.admin_only,
+			skip_classifiers: input.skip_classifiers,
+			outbound_sender_domains: input.outbound_sender_domains,
+			drop_automated_and_calendar: input.drop_automated_and_calendar,
+			pre_ingest_gate_url: gate.url,
+			pre_ingest_gate_secret_encrypted: gate.secretEncrypted,
+		});
 		return c.json(
-			await store.createMailbox(address, input.name, options.actor),
+			gate.generatedSecret
+				? { ...created, pre_ingest_gate_secret: gate.generatedSecret }
+				: created,
 			201,
 		);
 	});
 	app.use("/api/v1/mailboxes/:mailboxId", async (c, next) => {
-		if (
-			options.mode === "live" &&
-			!(await mailboxConfig(db, c.req.param("mailboxId")))
-		)
+		const mailboxId = c.req.param("mailboxId");
+		if (options.mode === "live" && !(await mailboxConfig(db, mailboxId)))
 			throw new HTTPException(404);
+		const box = await store.mailbox(mailboxId);
+		if (box.admin_only && !isAdmin && !c.get("apiKey"))
+			throw new HTTPException(403, {
+				message: "Administrator access required",
+			});
 		await next();
 	});
 	app.use("/api/v1/mailboxes/:mailboxId/*", async (c, next) => {
-		if (
-			options.mode === "live" &&
-			!(await mailboxConfig(db, c.req.param("mailboxId")))
-		)
+		const mailboxId = c.req.param("mailboxId");
+		if (options.mode === "live" && !(await mailboxConfig(db, mailboxId)))
 			throw new HTTPException(404);
-		await store.mailbox(c.req.param("mailboxId"));
+		const box = await store.mailbox(mailboxId);
+		if (box.admin_only && !isAdmin && !c.get("apiKey"))
+			throw new HTTPException(403, {
+				message: "Administrator access required",
+			});
 		await next();
 	});
 	app.route(
@@ -532,14 +657,81 @@ export function createApi(db: Database, options: ApiOptions) {
 		c.json(await store.mailbox(c.req.param("mailboxId"))),
 	);
 	app.put("/api/v1/mailboxes/:mailboxId", async (c) => {
-		await store.mailbox(c.req.param("mailboxId"));
-		const { settings } = z
-			.object({ settings: z.object({ fromName: z.string().max(120) }) })
+		const mailboxId = c.req.param("mailboxId");
+		const input = mailboxControlsSchema
+			.extend({
+				settings: z.object({ fromName: z.string().max(120) }).optional(),
+			})
+			.strict()
 			.parse(await c.req.json());
-		const [row] = await db`UPDATE mailboxes SET settings = ${db.json(
-			settings,
-		)} WHERE id = ${c.req.param("mailboxId")} RETURNING *`;
-		return c.json(row);
+		const hasControls =
+			input.collector_only !== undefined ||
+			input.admin_only !== undefined ||
+			input.skip_classifiers !== undefined ||
+			input.outbound_sender_domains !== undefined ||
+			input.drop_automated_and_calendar !== undefined ||
+			input.pre_ingest_gate_url !== undefined ||
+			input.pre_ingest_gate_secret !== undefined;
+		if (!hasControls && input.settings === undefined)
+			throw new HTTPException(400, {
+				message: "Provide at least one setting to update",
+			});
+		if (hasControls && !isAdmin)
+			throw new HTTPException(403, {
+				message: "Administrator access required",
+			});
+		const updated = await db.begin(async (tx) => {
+			const [current] = await tx`SELECT settings, collector_only, admin_only,
+				skip_classifiers, to_json(outbound_sender_domains) AS outbound_sender_domains,
+				drop_automated_and_calendar, pre_ingest_gate_url, pre_ingest_gate_secret
+				FROM mailboxes WHERE id = ${mailboxId} FOR UPDATE`;
+			if (!current) throw new HTTPException(404, { message: "Not found" });
+			if (input.collector_only === true) {
+				const [def] =
+					await tx`SELECT s.id FROM inbox_settings i JOIN sender_identities s ON s.id=i.default_sender_identity_id WHERE i.id AND s.mailbox_id=${mailboxId} AND s.archived_at IS NULL`;
+				if (def)
+					throw new HTTPException(409, {
+						message:
+							"Choose another default sender before marking this mailbox collector-only",
+					});
+				await tx`UPDATE sender_identities SET active=false, archived_at=coalesce(archived_at,now()) WHERE mailbox_id=${mailboxId} AND archived_at IS NULL`;
+			}
+			const gate = await prepareGateConfig(
+				input.pre_ingest_gate_url,
+				input.pre_ingest_gate_secret,
+				(current.pre_ingest_gate_url as string | null) ?? null,
+				(current.pre_ingest_gate_secret as string | null) ?? null,
+			);
+			const nextSettings = input.settings ?? current.settings;
+			const nextCollectorOnly =
+				input.collector_only ?? Boolean(current.collector_only);
+			const nextAdminOnly = input.admin_only ?? Boolean(current.admin_only);
+			const nextSkipClassifiers =
+				input.skip_classifiers ?? Boolean(current.skip_classifiers);
+			const nextOutboundDomains =
+				input.outbound_sender_domains ??
+				(Array.isArray(current.outbound_sender_domains)
+					? (current.outbound_sender_domains as string[])
+					: []);
+			const nextDropNoise =
+				input.drop_automated_and_calendar ??
+				Boolean(current.drop_automated_and_calendar);
+			const [row] = await tx`UPDATE mailboxes
+				SET settings = ${tx.json(nextSettings)},
+					collector_only = ${nextCollectorOnly},
+					admin_only = ${nextAdminOnly},
+					skip_classifiers = ${nextSkipClassifiers},
+					outbound_sender_domains = ARRAY(SELECT jsonb_array_elements_text(${tx.json(nextOutboundDomains)}::jsonb)),
+					drop_automated_and_calendar = ${nextDropNoise},
+					pre_ingest_gate_url = ${gate.url},
+					pre_ingest_gate_secret = ${gate.secretEncrypted}
+				WHERE id = ${mailboxId}
+				RETURNING id, email, name, settings, created_by, created_at, collector_only, admin_only, skip_classifiers, to_json(outbound_sender_domains) AS outbound_sender_domains, drop_automated_and_calendar, pre_ingest_gate_url, (pre_ingest_gate_secret IS NOT NULL) AS pre_ingest_gate_secret_configured`;
+			return gate.generatedSecret
+				? { ...row, pre_ingest_gate_secret: gate.generatedSecret }
+				: row;
+		});
+		return c.json(updated);
 	});
 	app.delete("/api/v1/mailboxes/:mailboxId", async (c) => {
 		if (options.mode === "live")
@@ -688,6 +880,10 @@ export function createApi(db: Database, options: ApiOptions) {
 	app.post("/api/v1/mailboxes/:mailboxId/drafts", async (c) => {
 		const input = draftSchema.parse(await c.req.json());
 		const mailbox = await store.mailbox(c.req.param("mailboxId"));
+		if (mailbox.collector_only)
+			throw new HTTPException(403, {
+				message: "Collector-only mailboxes cannot send mail",
+			});
 		const existing = input.draft_id
 			? await store.message(mailbox.id, input.draft_id)
 			: undefined;
@@ -777,6 +973,11 @@ export function createApi(db: Database, options: ApiOptions) {
 	for (const action of ["", "/:id/reply", "/:id/forward"]) {
 		app.post(`/api/v1/mailboxes/:mailboxId/emails${action}`, async (c) => {
 			const input = sendSchema.parse(await c.req.json());
+			const mailbox = await store.mailbox(c.req.param("mailboxId"));
+			if (mailbox.collector_only)
+				throw new HTTPException(403, {
+					message: "Collector-only mailboxes cannot send mail",
+				});
 			if (options.mode === "live") {
 				const actor = c.get("apiKey")
 					? `api-key:${c.get("apiKey")!.id}`
@@ -790,7 +991,7 @@ export function createApi(db: Database, options: ApiOptions) {
 					await sendReal(
 						db,
 						options.sender,
-						c.req.param("mailboxId"),
+						mailbox.id,
 						key,
 						input,
 						actor,
@@ -801,7 +1002,6 @@ export function createApi(db: Database, options: ApiOptions) {
 					201,
 				);
 			}
-			const mailbox = await store.mailbox(c.req.param("mailboxId"));
 
 			const draft = input.draft_id
 				? await store.message(mailbox.id, input.draft_id)

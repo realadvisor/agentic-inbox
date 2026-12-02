@@ -21,6 +21,15 @@ export interface Mailbox {
 	email: string;
 	name: string;
 	settings?: MailboxSettings;
+	created_by?: string | null;
+	created_at?: string;
+	collector_only?: boolean;
+	admin_only?: boolean;
+	skip_classifiers?: boolean;
+	outbound_sender_domains?: string[];
+	drop_automated_and_calendar?: boolean;
+	pre_ingest_gate_url?: string | null;
+	pre_ingest_gate_secret_configured?: boolean;
 }
 
 export type {

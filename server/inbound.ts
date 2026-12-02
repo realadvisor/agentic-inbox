@@ -1,6 +1,13 @@
-import PostalMime, { type Address } from "postal-mime";
+import PostalMime, { type Address, type Email } from "postal-mime";
 import type { Database } from "./db";
 import { mailboxConfig } from "./mailboxes";
+import {
+	checkPreIngestGate,
+	detectDirection,
+	noiseDropReason,
+	type IngestDirection,
+} from "./inbound-filter";
+import type { validateDestination } from "./webhooks/security";
 export interface ObjectStore {
 	get(key: string): Promise<{ arrayBuffer(): Promise<ArrayBuffer> } | null>;
 	put(key: string, value: ArrayBuffer | Uint8Array | string): Promise<unknown>;
@@ -11,6 +18,11 @@ export interface InboundMessage {
 	raw: ReadableStream;
 	rawSize: number;
 	setReject(reason: string): void;
+}
+export interface IngestOptions {
+	webhookSecretKey?: string;
+	request?: typeof fetch;
+	resolveDestination?: typeof validateDestination;
 }
 const escape = (s: string) =>
 	s
@@ -28,9 +40,11 @@ export async function ingest(
 	message: InboundMessage,
 	db: Database,
 	objects: ObjectStore,
+	options: IngestOptions = {},
 ) {
 	const mailbox = message.to.toLowerCase();
-	if (!(await mailboxConfig(db, mailbox))) {
+	const config = await mailboxConfig(db, mailbox);
+	if (!config) {
 		message.setReject("Unknown mailbox");
 		return;
 	}
@@ -68,18 +82,102 @@ export async function ingest(
 		(x) => x.toString(16).padStart(2, "0"),
 	).join("");
 	const rawKey = `raw/${mailbox}/${hash}.eml`;
-	// Persist the original before parsing so an ingestion failure remains recoverable.
+	const hasPrePersistControls =
+		config.drop_automated_and_calendar ||
+		config.outbound_sender_domains.length > 0 ||
+		Boolean(config.pre_ingest_gate_url);
+	let preParsed: Email | undefined;
+	let direction: IngestDirection = "inbound";
+	if (hasPrePersistControls) {
+		try {
+			preParsed = await PostalMime.parse(raw, {
+				maxNestingDepth: 30,
+				maxHeadersSize: 256000,
+			});
+		} catch {
+			// Fail closed before storage so unvetted mail never reaches R2 or Postgres.
+			console.error(
+				JSON.stringify({
+					event: "inbox_pre_ingest_dropped",
+					mailbox,
+					reason: "parse_failed",
+				}),
+			);
+			return;
+		}
+		const dir = detectDirection(
+			preParsed,
+			message.from,
+			config.outbound_sender_domains,
+		);
+		direction = dir.direction;
+		if (dir.dropInternal) {
+			console.info(
+				JSON.stringify({
+					event: "inbox_pre_ingest_dropped",
+					mailbox,
+					direction,
+					reason: "internal_only",
+				}),
+			);
+			return;
+		}
+		if (config.drop_automated_and_calendar) {
+			const reason = noiseDropReason(preParsed, message.from, mailbox);
+			if (reason) {
+				console.info(
+					JSON.stringify({
+						event: "inbox_pre_ingest_dropped",
+						mailbox,
+						direction,
+						reason,
+					}),
+				);
+				return;
+			}
+		}
+		if (config.pre_ingest_gate_url) {
+			const decision = await checkPreIngestGate({
+				mailbox,
+				direction,
+				parsed: preParsed,
+				envelopeFrom: message.from,
+				gateUrl: config.pre_ingest_gate_url,
+				encryptedSecret: config.pre_ingest_gate_secret,
+				webhookSecretKey: options.webhookSecretKey,
+				request: options.request,
+				resolveDestination: options.resolveDestination,
+			});
+			if (!decision.allow) {
+				console.info(
+					JSON.stringify({
+						event: "inbox_pre_ingest_dropped",
+						mailbox,
+						direction,
+						reason: decision.reason,
+					}),
+				);
+				return;
+			}
+		}
+	}
+	// Persist the original before delivery so any downstream failure remains recoverable.
 	await objects.put(rawKey, raw);
 	await db`INSERT INTO inbound_recovery(mailbox_id, raw_hash, raw_storage_key, envelope_from, size)
  VALUES(${mailbox},${hash},${rawKey},${message.from.slice(0, 1000)},${raw.byteLength}) ON CONFLICT(mailbox_id,raw_hash) DO NOTHING`;
 	let stage = "parse";
 	try {
-		const parsed = await PostalMime.parse(raw, {
-			maxNestingDepth: 30,
-			maxHeadersSize: 256000,
-		});
+		const parsed =
+			preParsed ??
+			(await PostalMime.parse(raw, {
+				maxNestingDepth: 30,
+				maxHeadersSize: 256000,
+			}));
 		stage = "delivery";
 		const messageId = parsed.messageId ?? `<${hash}@ingest.realadvisor.com>`;
+		const folderId = direction === "outbound" ? "sent" : "inbox";
+		const deliveryStatus = direction === "outbound" ? "sent" : "received";
+		const read = direction === "outbound";
 		await db.begin(async (tx) => {
 			// Serialize ingestion per mailbox for duplicate delivery and thread assignment.
 			await tx`SELECT pg_advisory_xact_lock(hashtext(${mailbox}))`;
@@ -104,10 +202,10 @@ export async function ingest(
 				}
 			}
 			const date = parsed.date ? new Date(parsed.date) : new Date();
-			await tx`INSERT INTO emails (id,mailbox_id,folder_id,subject,sender,recipient,cc,date,body,in_reply_to,email_references,thread_id,message_id,raw_storage_key,reply_to)
-   VALUES (${id},${mailbox},'inbox',${parsed.subject ?? ""},${addresses(parsed.from ? [parsed.from] : []) || message.from},${addresses(parsed.to) || mailbox},${addresses(parsed.cc)},${Number.isNaN(date.getTime()) ? new Date() : date},${parsed.html ?? escape(parsed.text ?? "")},${parsed.inReplyTo ?? null},${parsed.references ?? null},${thread},${messageId},${rawKey},${addresses(parsed.replyTo) || null})`;
+			await tx`INSERT INTO emails (id,mailbox_id,folder_id,delivery_status,read,subject,sender,recipient,cc,date,body,in_reply_to,email_references,thread_id,message_id,raw_storage_key,reply_to)
+   VALUES (${id},${mailbox},${folderId},${deliveryStatus},${read},${parsed.subject ?? ""},${addresses(parsed.from ? [parsed.from] : []) || message.from},${addresses(parsed.to) || mailbox},${addresses(parsed.cc)},${Number.isNaN(date.getTime()) ? new Date() : date},${parsed.html ?? escape(parsed.text ?? "")},${parsed.inReplyTo ?? null},${parsed.references ?? null},${thread},${messageId},${rawKey},${addresses(parsed.replyTo) || null})`;
 			// Address indexing is transactional with delivery; MIME supplies the optional name.
-			if (parsed.from?.address && parsed.from.name?.trim()) {
+			if (direction === "inbound" && parsed.from?.address && parsed.from.name?.trim()) {
 				await tx`UPDATE mailbox_contacts SET name=${parsed.from.name.trim().slice(0, 200)}
 				WHERE mailbox_id=${mailbox} AND email=${parsed.from.address.toLowerCase().trim()}`;
 			}

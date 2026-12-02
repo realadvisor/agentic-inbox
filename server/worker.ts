@@ -436,10 +436,15 @@ async function email(
 		fetch_types: false,
 	});
 	try {
-		await ingest(message, db, {
-			get: (key) => env.ATTACHMENTS.get(key),
-			put: (key, value) => env.ATTACHMENTS.put!(key, value),
-		});
+		await ingest(
+			message,
+			db,
+			{
+				get: (key) => env.ATTACHMENTS.get(key),
+				put: (key, value) => env.ATTACHMENTS.put!(key, value),
+			},
+			{ webhookSecretKey: env.WEBHOOK_SECRET_KEY },
+		);
 		if (ctx) {
 			ctx.waitUntil(
 				background(
