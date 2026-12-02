@@ -483,6 +483,30 @@
 										"type": "string",
 										"minLength": 1,
 										"maxLength": 120
+									},
+									"collector_only": {
+										"type": "boolean"
+									},
+									"admin_only": {
+										"type": "boolean"
+									},
+									"skip_classifiers": {
+										"type": "boolean"
+									},
+									"outbound_sender_domains": {
+										"type": "array",
+										"items": { "type": "string" }
+									},
+									"drop_automated_and_calendar": {
+										"type": "boolean"
+									},
+									"pre_ingest_gate_url": {
+										"type": "string",
+										"nullable": true
+									},
+									"pre_ingest_gate_secret": {
+										"type": "string",
+										"nullable": true
 									}
 								},
 								"required": ["email", "name"]
@@ -708,9 +732,32 @@
 											}
 										},
 										"required": ["fromName"]
+									},
+									"collector_only": {
+										"type": "boolean"
+									},
+									"admin_only": {
+										"type": "boolean"
+									},
+									"skip_classifiers": {
+										"type": "boolean"
+									},
+									"outbound_sender_domains": {
+										"type": "array",
+										"items": { "type": "string" }
+									},
+									"drop_automated_and_calendar": {
+										"type": "boolean"
+									},
+									"pre_ingest_gate_url": {
+										"type": "string",
+										"nullable": true
+									},
+									"pre_ingest_gate_secret": {
+										"type": "string",
+										"nullable": true
 									}
-								},
-								"required": ["settings"]
+								}
 							}
 						}
 					}
@@ -8062,6 +8109,29 @@
 					"created_at": {
 						"type": "string",
 						"format": "date-time"
+					},
+					"collector_only": {
+						"type": "boolean"
+					},
+					"admin_only": {
+						"type": "boolean"
+					},
+					"skip_classifiers": {
+						"type": "boolean"
+					},
+					"outbound_sender_domains": {
+						"type": "array",
+						"items": { "type": "string" }
+					},
+					"drop_automated_and_calendar": {
+						"type": "boolean"
+					},
+					"pre_ingest_gate_url": {
+						"type": "string",
+						"nullable": true
+					},
+					"pre_ingest_gate_secret_configured": {
+						"type": "boolean"
 					}
 				},
 				"required": ["id", "email", "name", "settings"]

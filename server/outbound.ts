@@ -27,7 +27,8 @@ export async function sendReal(
 	isReply = false,
 	senderAccess: SenderAccess = {},
 ): Promise<AcceptedSendResult> {
-	if (!(await mailboxConfig(db, mailbox)))
+	const config = await mailboxConfig(db, mailbox);
+	if (!config || config.collector_only)
 		throw new HTTPException(403, {
 			message: "Mailbox is not enabled for sending",
 		});

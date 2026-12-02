@@ -12,11 +12,14 @@ import {
 
 export class SenderStore {
 	constructor(readonly db: Database) {}
-	async configuration(): Promise<SenderConfiguration> {
+	async configuration(includeAdminOnly = true): Promise<SenderConfiguration> {
 		const senders = await this.db<
 			SenderIdentity[]
 		>`SELECT s.*,COALESCE(s.name,m.settings->>'fromName',m.name,s.email) AS name,m.settings
-   FROM sender_identities s LEFT JOIN mailboxes m ON m.id=s.mailbox_id WHERE s.archived_at IS NULL ORDER BY s.email`;
+   FROM sender_identities s LEFT JOIN mailboxes m ON m.id=s.mailbox_id
+   WHERE s.archived_at IS NULL AND NOT COALESCE((to_jsonb(m)->>'collector_only')::boolean,false)
+    AND (${includeAdminOnly} OR NOT COALESCE((to_jsonb(m)->>'admin_only')::boolean,false))
+   ORDER BY s.email`;
 		const [settings] = await this.db<
 			{ default_sender_identity_id: string | null }[]
 		>`SELECT default_sender_identity_id FROM inbox_settings WHERE id`;
@@ -50,10 +53,14 @@ export class SenderStore {
 					message: "API key does not permit this sender's mailbox",
 				});
 			const [mailbox] =
-				await tx`SELECT id FROM mailboxes WHERE id=${input.mailbox_id}`;
+				await tx`SELECT id, collector_only FROM mailboxes WHERE id=${input.mailbox_id}`;
 			if (!mailbox)
 				throw new HTTPException(400, {
 					message: "Choose an existing sending mailbox",
+				});
+			if (mailbox.collector_only)
+				throw new HTTPException(403, {
+					message: "Collector-only mailboxes cannot have sender identities",
 				});
 			if (
 				options.live &&

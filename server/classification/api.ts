@@ -98,6 +98,39 @@ export function classifierApi(
 			);
 		await next();
 	});
+	app.use("/results/:mailbox", async (c, next) => {
+		if (!options.admin && !c.get("apiKey")) {
+			const [box] =
+				await db`SELECT admin_only FROM mailboxes WHERE id=${c.req.param("mailbox")}`;
+			if (box?.admin_only)
+				throw new HTTPException(403, {
+					message: "Administrator access required",
+				});
+		}
+		await next();
+	});
+	app.use("/results/:mailbox/*", async (c, next) => {
+		if (!options.admin && !c.get("apiKey")) {
+			const [box] =
+				await db`SELECT admin_only FROM mailboxes WHERE id=${c.req.param("mailbox")}`;
+			if (box?.admin_only)
+				throw new HTTPException(403, {
+					message: "Administrator access required",
+				});
+		}
+		await next();
+	});
+	app.use("/threads/:mailbox/*", async (c, next) => {
+		if (!options.admin && !c.get("apiKey")) {
+			const [box] =
+				await db`SELECT admin_only FROM mailboxes WHERE id=${c.req.param("mailbox")}`;
+			if (box?.admin_only)
+				throw new HTTPException(403, {
+					message: "Administrator access required",
+				});
+		}
+		await next();
+	});
 	app.get("/health", async (c) => c.json(await classifierHealth(db)));
 	app.route("/reapply-rules", reapplyApi(db, options.actor));
 	app.get("/threads/:mailbox/:thread/classifications", async (c) =>

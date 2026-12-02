@@ -5,7 +5,7 @@ import { ingest, type ObjectStore } from "./inbound";
 export const requiredMigrations = [
 	1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
 	23, 24, 25, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42,
-	43, 44, 45, 46, 47, 48, 49, 50, 51,
+	43, 44, 45, 46, 47, 48, 49, 50, 51, 52,
 ];
 
 export async function readiness(
@@ -27,7 +27,12 @@ export async function readiness(
 
 export function operationsApi(
 	db: Database,
-	options: { admin: boolean; actor: string; objects?: ObjectStore },
+	options: {
+		admin: boolean;
+		actor: string;
+		objects?: ObjectStore;
+		webhookSecretKey?: string;
+	},
 ) {
 	const app = new Hono();
 	app.use("*", async (c, next) => {
@@ -84,6 +89,7 @@ export function operationsApi(
 				},
 				db,
 				options.objects,
+				{ webhookSecretKey: options.webhookSecretKey },
 			);
 		} catch {
 			return c.json({ error: "Replay failed; record retained for retry" }, 503);

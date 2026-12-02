@@ -85,22 +85,50 @@ export class InboxStore {
 		>`SELECT DISTINCT ON (j.thread_id,g.id) j.thread_id,g.id AS group_id,g.name,j.score,j.confidence,(j.status='review') AS needs_review,(SELECT count(*)::int-1 FROM tags levels WHERE levels.group_id=g.id AND levels.archived_at IS NULL) AS maximum FROM conversation_classifications j JOIN classifiers c ON c.id=j.classifier_id JOIN tags t ON t.id=c.tag_id JOIN tag_groups g ON g.id=t.group_id JOIN conversations v ON v.mailbox_id=j.mailbox_id AND v.thread_id=j.thread_id WHERE j.mailbox_id=${mailbox} AND j.thread_id IN ${this.db([...new Set(threads)])} AND g.selection='score' AND t.archived_at IS NULL AND j.score IS NOT NULL AND j.revision=c.revision AND j.generation=v.generation AND j.status IN ('complete','review') AND NOT tag_manually_overridden(j.mailbox_id,j.thread_id,c.tag_id) ORDER BY j.thread_id,g.id,j.updated_at DESC`;
 	}
 	async listMailboxes() {
-		return this.db<Mailbox[]>`SELECT * FROM mailboxes ORDER BY name`;
+		return this.db<
+			Mailbox[]
+		>`SELECT id, email, name, settings, created_by, created_at, collector_only, admin_only, skip_classifiers, to_json(outbound_sender_domains) AS outbound_sender_domains, drop_automated_and_calendar, pre_ingest_gate_url, (pre_ingest_gate_secret IS NOT NULL) AS pre_ingest_gate_secret_configured FROM mailboxes ORDER BY name`;
 	}
 	async mailbox(id: string) {
 		return required(
-			(await this.db<Mailbox[]>`SELECT * FROM mailboxes WHERE id = ${id}`)[0],
+			(
+				await this.db<
+					Mailbox[]
+				>`SELECT id, email, name, settings, created_by, created_at, collector_only, admin_only, skip_classifiers, to_json(outbound_sender_domains) AS outbound_sender_domains, drop_automated_and_calendar, pre_ingest_gate_url, (pre_ingest_gate_secret IS NOT NULL) AS pre_ingest_gate_secret_configured FROM mailboxes WHERE id = ${id}`
+			)[0],
 		);
 	}
-	async createMailbox(email: string, name: string, actor?: string) {
+	async createMailbox(
+		email: string,
+		name: string,
+		actor?: string,
+		controls: {
+			collector_only?: boolean;
+			admin_only?: boolean;
+			skip_classifiers?: boolean;
+			outbound_sender_domains?: string[];
+			drop_automated_and_calendar?: boolean;
+			pre_ingest_gate_url?: string | null;
+			pre_ingest_gate_secret_encrypted?: string | null;
+		} = {},
+	) {
+		const collectorOnly = Boolean(controls.collector_only);
+		const adminOnly = Boolean(controls.admin_only);
+		const skipClassifiers = Boolean(controls.skip_classifiers);
+		const outboundDomains = controls.outbound_sender_domains ?? [];
+		const dropNoise = Boolean(controls.drop_automated_and_calendar);
+		const gateUrl = controls.pre_ingest_gate_url ?? null;
+		const gateSecret = controls.pre_ingest_gate_secret_encrypted ?? null;
 		return this.db.begin(async (tx) => {
 			const [mailbox] = await tx<
 				Mailbox[]
-			>`INSERT INTO mailboxes (id, email, name, created_by) VALUES (${email}, ${email}, ${name}, ${actor ?? null}) RETURNING *`;
+			>`INSERT INTO mailboxes (id, email, name, created_by, collector_only, admin_only, skip_classifiers, outbound_sender_domains, drop_automated_and_calendar, pre_ingest_gate_url, pre_ingest_gate_secret)
+    VALUES (${email}, ${email}, ${name}, ${actor ?? null}, ${collectorOnly}, ${adminOnly}, ${skipClassifiers}, ARRAY(SELECT jsonb_array_elements_text(${tx.json(outboundDomains)}::jsonb)), ${dropNoise}, ${gateUrl}, ${gateSecret})
+    RETURNING id, email, name, settings, created_by, created_at, collector_only, admin_only, skip_classifiers, to_json(outbound_sender_domains) AS outbound_sender_domains, drop_automated_and_calendar, pre_ingest_gate_url, (pre_ingest_gate_secret IS NOT NULL) AS pre_ingest_gate_secret_configured`;
 			for (const [id, label] of Object.entries(FOLDER_DISPLAY_NAMES)) {
 				await tx`INSERT INTO folders (mailbox_id, id, name, is_deletable) VALUES (${email}, ${id}, ${label}, false)`;
 			}
-			if (email !== "all@ingest.realadvisor.com") {
+			if (!collectorOnly && email !== "all@ingest.realadvisor.com") {
 				const address = liveSender(email) ?? email;
 				await tx`INSERT INTO sender_identities (id,email,mailbox_id) VALUES (${address},${address},${email})
      ON CONFLICT (id) DO UPDATE SET mailbox_id=EXCLUDED.mailbox_id WHERE sender_identities.mailbox_id IS NULL OR (EXCLUDED.mailbox_id LIKE '%@ingest.realadvisor.com' AND sender_identities.mailbox_id NOT LIKE '%@ingest.realadvisor.com')`;
