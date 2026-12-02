@@ -17,8 +17,8 @@ export class SenderStore {
 			SenderIdentity[]
 		>`SELECT s.*,COALESCE(s.name,m.settings->>'fromName',m.name,s.email) AS name,m.settings
    FROM sender_identities s LEFT JOIN mailboxes m ON m.id=s.mailbox_id
-   WHERE s.archived_at IS NULL AND NOT COALESCE(m.collector_only,false)
-    AND (${includeAdminOnly} OR NOT COALESCE(m.admin_only,false))
+   WHERE s.archived_at IS NULL AND NOT COALESCE((to_jsonb(m)->>'collector_only')::boolean,false)
+    AND (${includeAdminOnly} OR NOT COALESCE((to_jsonb(m)->>'admin_only')::boolean,false))
    ORDER BY s.email`;
 		const [settings] = await this.db<
 			{ default_sender_identity_id: string | null }[]
